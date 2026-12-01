@@ -1,0 +1,789 @@
+#!/usr/bin/env python3
+"""map: keep a model-written repo map honest.
+
+MAP.md and map/*.md hold what a model wrote about the code. map/lock.tsv holds
+the git blob hash each file had when its row was last confirmed. This script
+only compares the two: it never writes prose, and the model never writes hashes.
+Only files that a row or an invariant names are tracked.
+
+  map init             create MAP.md and map/lock.tsv if missing; in a MAP.md
+                       that has the rules markers, bring the rules up to date
+  map check [--all] [--cached]
+                       list the rows that can no longer be trusted (exit 1 if any);
+                       --cached judges the index, what the next commit will hold,
+                       instead of the working tree
+  map diff <path>...   show the rows that name each stale file beside what has
+                       changed in it since they were stamped
+  map stamp <path>...  record that the rows naming these files match their content;
+                       a file is given as path@hash, the way check prints it, so
+                       one changed since is refused; a directory is given bare
+                       and may only bring in rows that were never stamped
+  map hook             Claude Code hook: as PreToolUse, show the rows that name
+                       the file of the tool call; as Stop, block once while stale
+"""
+
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+from collections import Counter
+
+MAP_FILE = "MAP.md"
+MAP_DIR = "map"
+LOCK = MAP_DIR + "/lock.tsv"
+HASH_LEN = 12
+MAX_LISTED = 40
+
+# A row opens with its own file, then any other files its claim rests on.
+ROW = re.compile(r"^- ((?:`[^`]+`, )*`[^`]+`): \S")
+ROW_PATH = re.compile(r"`([^`]+)`")
+ROW_SHAPE = "expected at the start of the line: - `path`: text, or - `path`, `other/path`: text"
+# Any list item that opens with a code span was meant as a row, whatever its
+# bullet or indent. One that ROW rejects has to be reported: skipped in
+# silence, it would leave its file untracked while check still says clean.
+ROW_LIKE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+`")
+# In MAP.md only this section is read for rows: elsewhere a list item may
+# open with a code span for reasons of its own, as the row example in the
+# rules does. A deeper heading stays inside the section.
+INVARIANTS = "## Invariants"
+SECTION = re.compile(r"^#{1,2} ")
+# The lookbehind keeps a longer path such as docs/map/intro.md from being read
+# as a link to a block file.
+BLOCK_LINK = re.compile(r"(?<![\w./-])(?:\./)?(" + MAP_DIR + r"/[\w.-]+\.md)")
+LOCK_HASH = re.compile(rb"[0-9a-f]{%d}" % HASH_LEN)
+PINNED = re.compile(r"(.+)@([0-9a-f]{%d})" % HASH_LEN)
+NEEDS_STAMP = ("changed", "new")
+
+RULES_BEGIN = "<!-- map:rules:begin"
+RULES_END = "<!-- map:rules:end -->"
+RULES_SPAN = re.compile(re.escape(RULES_BEGIN) + ".*?" + re.escape(RULES_END), re.S)
+
+RULES = RULES_BEGIN + """ `{map} init` rewrites everything up to map:rules:end
+when the script's rules change, so an edit made in here is lost -->
+## Using this map
+
+This file is the overview. `map/<block>.md` holds one row for each file that
+has something worth knowing before you touch it; read the block for the area
+you are about to work in. A row describes the files it names as they were
+when last stamped, so run `{map} check` before relying on rows: a path it
+lists has changed since, and the source wins over every row it is listed with.
+
+The map is a lead, not a fact. `check` can tell that a file a row names has
+changed and nothing more about whether the map is true: not a row that was
+wrong when written, not a claim that rests on a file its row does not name,
+not the description or an invariant that names no file. So before a row or an
+invariant shapes how you build something, confirm it in the source. Both are
+background for the task you were given, not tasks of their own: when one
+mentions a problem your task does not touch, leave the problem alone.
+
+Update the map once your change has settled, before you commit, not after
+every edit: a row rewritten for half-finished code is wasted work. Run
+`{map} check`. For each path it lists, run `{map} diff` on it to see every
+row that names the file beside what has changed in it since they were
+stamped; where there is no diff to show, as for a file never stamped, read
+the file instead. Fix those rows, or delete one when nothing in it is still
+worth keeping, then run `{map} stamp` with the path exactly as listed,
+`@hash` included. The hash is the content `check` saw: `stamp` refuses a file
+given without one, and a file that changed after you looked. Stamping records
+"every row that names this file matches this content", so never stamp a file
+whose changes you have not read.
+
+Only files a row names are tracked, so add a row when you learn something
+about a file that its name and a search would not reveal. Most files need none.
+
+A row is one line in a block file:
+
+    - `path/from/repo/root`: what it is for. ⚠ what breaks if you get it wrong.
+
+When what a row says also rests on other files, name them after its own. The
+row then goes stale when any of them changes, and is shown to whoever touches
+any of them:
+
+    - `path/a`, `path/b`: how a relies on b. ⚠ what breaks if b stops doing it.
+
+Write only what a tool cannot derive. Symbols, imports, and the file tree are
+one search away and go stale when copied here; intent and traps are not.
+Write what stays true for as long as the code does: a TODO, a plan, or a
+ticket number outlives its reason and reads as an order to the next reader.
+When files enforce an invariant, open it with them under `## Invariants`, the
+way a row opens, so `check` lists the invariant when one of them changes.
+""" + RULES_END
+
+MAP_TEMPLATE = """# Repo map
+
+<!-- One or two sentences: what this project is and who uses it. -->
+
+{rules}
+
+## Invariants
+
+<!-- Rules that hold across the codebase and are not obvious from one file. -->
+
+## Blocks
+
+<!-- One line per block file, for example:
+- [map/storage.md](map/storage.md): durable writes and locking
+-->
+"""
+
+
+class MapError(Exception):
+    """A problem with the environment or the arguments, not with the map."""
+
+
+def git(root, *args, stdin=None):
+    # scope's pathspec carries magic, which a GIT_LITERAL_PATHSPECS=1 inherited
+    # from the environment would turn into plain text that matches no file.
+    proc = subprocess.run(
+        ["git", "-C", root, "--no-literal-pathspecs", *args], input=stdin, capture_output=True
+    )
+    if proc.returncode != 0:
+        raise MapError("git %s failed: %s" % (args[0], os.fsdecode(proc.stderr).strip()))
+    return proc.stdout
+
+
+def find_root(start="."):
+    proc = subprocess.run(["git", "-C", start, "rev-parse", "--show-toplevel"], capture_output=True)
+    if proc.returncode != 0:
+        raise MapError("not inside a git repository")
+    return os.fsdecode(proc.stdout).rstrip("\n")
+
+
+def require_map(root, index=None):
+    if index is not None:
+        if MAP_FILE not in index:
+            raise MapError("%s is not staged; `git add %s %s` first" % (MAP_FILE, MAP_FILE, MAP_DIR))
+    elif not os.path.isfile(os.path.join(root, MAP_FILE)):
+        raise MapError("no %s here; run `%s init` first" % (MAP_FILE, sys.argv[0]))
+
+
+def staged(root):
+    """Map each regular file in the index to its blob hash.
+
+    The index is what the next commit will hold, and that is all a pre-commit
+    hook may judge: the working tree can be ahead of it (an edit not added
+    yet) or behind what it needs (a stamp not added yet). A path with an
+    unresolved merge has no stage-0 entry and is left out, as a symlink or a
+    submodule is.
+    """
+    index = {}
+    for entry in git(root, "ls-files", "--stage", "-z").split(b"\0"):
+        meta, tab, path = entry.partition(b"\t")
+        if not tab:
+            continue
+        mode, digest, stage = meta.split()
+        if stage == b"0" and mode in (b"100644", b"100755"):
+            index[os.fsdecode(path)] = digest.decode("ascii")
+    return index
+
+
+def read_bytes(root, name, index=None):
+    """One of the map's own files, or None when it does not exist.
+
+    Given what `staged` returned, the staged copy is read, not the one on disk.
+    """
+    if index is not None:
+        return git(root, "cat-file", "blob", index[name]) if name in index else None
+    try:
+        with open(os.path.join(root, name), "rb") as handle:
+            return handle.read()
+    except FileNotFoundError:
+        return None
+
+
+def read_text(root, name, index=None):
+    # Decoded the way open() would, so a line number is the one an editor shows.
+    return io.TextIOWrapper(io.BytesIO(read_bytes(root, name, index)), encoding="utf-8")
+
+
+def scope(root, wanted, within=(".",), index=None):
+    """Map each wanted path git tracks or would track to its working-tree blob hash.
+
+    A wanted path that is missing, ignored by git, or not a regular file is
+    left out, and so are the map's own files. Hashing through git rather than
+    hashlib applies the repository's own line-ending and filter rules, so a
+    CRLF checkout does not look changed. `within` holds the pathspecs git
+    lists: the hook narrows them to the files it reports on, since it runs on
+    every tool call and cannot afford to walk the whole tree. Given what
+    `staged` returned, the hashes are the staged ones and a path that is not
+    staged is left out.
+    """
+    if index is not None:
+        listed = set(index) & set(wanted)
+        listed -= under(listed, MAP_FILE) | under(listed, MAP_DIR)
+        return {path: index[path][:HASH_LEN] for path in listed}
+    listed = set(os.fsdecode(git(
+        root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", *within,
+    )).split("\0"))
+    # Dropped here and not by an exclude pathspec: when `within` names a file,
+    # git (seen in 2.50) loses that file to any exclude shorter than its
+    # directory part, so `src/a.py` with `:(exclude)map` lists nothing.
+    listed -= under(listed, MAP_FILE) | under(listed, MAP_DIR)
+    paths = []
+    for path in sorted(listed & set(wanted)):
+        full = os.path.join(root, path)
+        # Submodules and symlinks are listed too; only regular files have rows.
+        if not os.path.isfile(full) or os.path.islink(full):
+            continue
+        # hash-object reads one path per line and unquotes a leading '"'.
+        if path.startswith('"'):
+            raise MapError("unsupported file name %r; remove its row" % path)
+        paths.append(path)
+    return hash_paths(root, paths)
+
+
+def hash_paths(root, paths, write=False):
+    """Map each path to its blob hash; `write` also stores the blobs in git."""
+    if not paths:
+        return {}
+    hashed = git(
+        root, "hash-object", *(["-w"] if write else []), "--stdin-paths",
+        stdin=os.fsencode("\n".join(paths) + "\n"),
+    )
+    digests = hashed.decode("ascii").split()
+    if len(digests) != len(paths):
+        raise MapError("git hashed %d of %d files" % (len(digests), len(paths)))
+    return {path: digest[:HASH_LEN] for path, digest in zip(paths, digests)}
+
+
+def load_lock(root, index=None):
+    """Read path -> set of hashes; a union merge can leave several per path."""
+    lock = {}
+    for number, line in enumerate((read_bytes(root, LOCK, index) or b"").split(b"\n"), 1):
+        line = line.rstrip(b"\r")
+        if not line:
+            continue
+        digest, tab, path = line.partition(b"\t")
+        if not tab or not path or not LOCK_HASH.fullmatch(digest):
+            raise MapError(
+                "%s:%d is not a `hash<TAB>path` line (unresolved merge conflict?)" % (LOCK, number)
+            )
+        lock.setdefault(os.fsdecode(path), set()).add(digest.decode("ascii"))
+    return lock
+
+
+def save_lock(root, lock):
+    body = b"".join(
+        os.fsencode("%s\t%s\n" % (digest, path))
+        for path in sorted(lock)
+        for digest in sorted(lock[path])
+    )
+    target = os.path.join(root, LOCK)
+    with open(target + ".tmp", "wb") as handle:
+        handle.write(body)
+    os.replace(target + ".tmp", target)
+
+
+def block_files(root, index=None):
+    if index is not None:
+        return sorted(
+            path for path in index if os.path.dirname(path) == MAP_DIR and path.endswith(".md")
+        )
+    try:
+        names = os.listdir(os.path.join(root, MAP_DIR))
+    except FileNotFoundError:
+        return []
+    return sorted(MAP_DIR + "/" + name for name in names if name.endswith(".md"))
+
+
+def invariant_lines(root, index=None):
+    """The numbered lines of MAP.md that lie in its Invariants section."""
+    inside = False
+    for number, line in enumerate(read_text(root, MAP_FILE, index), 1):
+        if SECTION.match(line):
+            inside = line.rstrip() == INVARIANTS
+        elif inside:
+            yield number, line
+
+
+def load_rows(root, blocks, index=None):
+    """Read every row, and every invariant that opens the way a row does.
+
+    Returns (refs, named, findings, repeats). refs maps a path to the places,
+    each a "map/block.md:line", that name it; named maps a place back to the
+    paths it names. The first path of a row in a block file is the file the
+    row belongs to: its place leads that file's refs, and a file may have only
+    one such row. The first is the one kept; repeats maps a path to where its
+    later rows are, so the hook can name them from this same scan. An
+    invariant belongs to no file, so any number may name the same one.
+    """
+    refs, named, own, findings, repeats = {}, {}, {}, [], {}
+    sources = [(name, enumerate(read_text(root, name, index), 1)) for name in blocks]
+    sources.append((MAP_FILE, invariant_lines(root, index)))
+    for name, lines in sources:
+        for number, line in lines:
+            if not ROW_LIKE.match(line):
+                continue
+            where = "%s:%d" % (name, number)
+            match = ROW.match(line)
+            if not match:
+                findings.append(("malformed", where, ROW_SHAPE))
+                continue
+            paths = list(dict.fromkeys(ROW_PATH.findall(match.group(1))))
+            owner = paths[0] if name != MAP_FILE else None
+            if owner in own:
+                findings.append(("duplicate", where, "`%s` already has a row at %s" % (owner, own[owner])))
+                repeats.setdefault(owner, []).append(where)
+                continue
+            if owner is not None:
+                own[owner] = where
+            named[where] = paths
+            for path in paths:
+                places = refs.setdefault(path, [])
+                places.insert(0 if path == owner else len(places), where)
+    return refs, named, findings, repeats
+
+
+def link_findings(root, blocks, index=None):
+    """A block file MAP.md does not mention is one no reader will ever open."""
+    text = re.sub(r"<!--.*?-->", "", read_text(root, MAP_FILE, index).read(), flags=re.S)
+    linked = set(BLOCK_LINK.findall(text))
+    unlinked = [(
+        "unlinked", name, "%s does not mention it" % MAP_FILE
+    ) for name in blocks if name not in linked]
+    dangling = [(
+        "dangling", MAP_FILE, "mentions %s, which does not exist" % name
+    ) for name in sorted(linked - set(blocks))]
+    return unlinked + dangling
+
+
+def collect(root, cached=False):
+    """Return (kind, subject, detail) for everything that needs attention.
+
+    Only files a row names are looked at: a file nobody wrote about has nothing
+    here that could go stale. A changed or new file is listed with every place
+    that names it, since each of them was confirmed against the old content.
+    `cached` reads the map, the lock and the files from the index, so the
+    answer is about the commit being prepared.
+    """
+    index = staged(root) if cached else None
+    require_map(root, index)
+    lock, blocks = load_lock(root, index), block_files(root, index)
+    refs, _, findings, _ = load_rows(root, blocks, index)
+    files = scope(root, refs, index=index)
+    findings = findings + link_findings(root, blocks, index)
+    absent = "not staged, or not a regular file" if cached else "missing, ignored by git, or not a regular file"
+    findings += [
+        ("orphan", where, "`%s` is %s" % (path, absent))
+        for path in sorted(refs)
+        if path not in files
+        for where in refs[path]
+    ]
+    # The hash is what this check saw, so stamp can refuse content it did not.
+    findings += [
+        ("changed", "%s@%s" % (path, files[path]), ", ".join(refs[path]))
+        for path in sorted(files)
+        if path in lock and files[path] not in lock[path]
+    ]
+    findings += [
+        ("new", "%s@%s" % (path, files[path]), ", ".join(refs[path]))
+        for path in sorted(files)
+        if path not in lock
+    ]
+    return findings
+
+
+def render(findings, limit, cached=False):
+    counts = Counter(kind for kind, _, _ in findings)
+    summary = ", ".join("%d %s" % (count, kind) for kind, count in counts.items())
+    shown = findings if limit is None else findings[:limit]
+    lines = ["map: %d need attention (%s)" % (len(findings), summary)]
+    lines += ["%-9s %s  [%s]" % finding for finding in shown]
+    if len(shown) < len(findings):
+        lines.append("... %d more; `%s check --all` lists them" % (len(findings) - len(shown), sys.argv[0]))
+    if cached:
+        # No stamp command here: stamp records the working tree, and the
+        # hashes above are the staged ones, which need not be the same.
+        lines.append(
+            "This judged the index, which is what the commit will hold. Run `%s check` "
+            "to judge the working tree and settle what it lists; once that is clean, "
+            "`git add` %s, %s/ and the files listed here."
+            % (sys.argv[0], MAP_FILE, MAP_DIR)
+        )
+        return "\n".join(lines)
+    stampable = [subject for kind, subject, _ in findings if kind in NEEDS_STAMP]
+    if stampable:
+        # Agents copy what they are shown, so show a command.
+        lines.append(
+            "For each changed/new path: `%s diff <path>` shows the rows that name it, "
+            "which are the places in brackets, beside what changed in the file since "
+            "they were stamped (a new path has no stamp, so read the file). Fix those "
+            "rows (delete one when nothing in it is still worth keeping), then stamp "
+            "the file with the second column copied whole, @hash included, so that a "
+            "file changed after this check is refused: %s stamp %s"
+            % (sys.argv[0], sys.argv[0], stampable[0])
+        )
+    return "\n".join(lines)
+
+
+def repo_relative(root, arg):
+    relative = os.path.relpath(os.path.realpath(arg), os.path.realpath(root)).replace(os.sep, "/")
+    if relative == ".." or relative.startswith("../"):
+        raise MapError("%s is outside the repository" % arg)
+    return relative
+
+
+def under(paths, target):
+    """The paths that are target itself or lie inside it as a directory."""
+    return {
+        path for path in paths
+        if target == "." or path == target or path.startswith(target + "/")
+    }
+
+
+def cmd_init(root):
+    script = os.path.relpath(os.path.realpath(__file__), os.path.realpath(root)).replace(os.sep, "/")
+    command = "map" if script.startswith("../") else script
+    map_dir = os.path.join(root, MAP_DIR)
+    if os.path.lexists(map_dir) and not os.path.isdir(map_dir):
+        raise MapError(
+            "`%s` here is a file, so the %s/ directory for block files cannot be "
+            "created; if it is this script, move it, for example to scripts/map"
+            % (MAP_DIR, MAP_DIR)
+        )
+    rules = RULES.replace("{map}", command)
+    created = []
+    for name, body in (
+        (MAP_FILE, MAP_TEMPLATE.replace("{rules}", rules)),
+        (LOCK, ""),
+    ):
+        target = os.path.join(root, name)
+        if os.path.exists(target):
+            continue
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "x", encoding="utf-8") as handle:
+            handle.write(body)
+        created.append(name)
+    if created:
+        print("map: created " + ", ".join(created))
+        return 0
+    # The rules are the script's own text, and a newer script can ask for
+    # steps the copy in MAP.md does not mention. Only what lies between the
+    # markers is replaced; a MAP.md without them is left as its author wrote it.
+    target = os.path.join(root, MAP_FILE)
+    with open(target, encoding="utf-8", newline="") as handle:
+        text = handle.read()
+    fresh = RULES_SPAN.sub(lambda match: rules, text, count=1)
+    if fresh == text:
+        print("map: already initialised")
+        return 0
+    with open(target + ".tmp", "w", encoding="utf-8", newline="") as handle:
+        handle.write(fresh)
+    os.replace(target + ".tmp", target)
+    print("map: updated the rules in %s" % MAP_FILE)
+    return 0
+
+
+def cmd_check(root, args):
+    if any(arg not in ("--all", "--cached") for arg in args):
+        raise MapError("usage: %s check [--all] [--cached]" % sys.argv[0])
+    cached = "--cached" in args
+    findings = collect(root, cached)
+    if not findings:
+        print("map: clean")
+        return 0
+    print(render(findings, None if "--all" in args else MAX_LISTED, cached))
+    return 1
+
+
+def match_arg(root, files, arg):
+    """Resolve a path argument to (path, its @hash or None, the named files it covers)."""
+    pinned = PINNED.fullmatch(arg)
+    given = pinned.group(1) if pinned else arg
+    target = repo_relative(root, given)
+    matched = under(files, target)
+    if not matched and not os.path.isabs(given):
+        # check lists paths from the repository root whichever directory it
+        # ran in, so a listed path has to work from a subdirectory too.
+        target = os.path.normpath(given).replace(os.sep, "/")
+        matched = under(files, target)
+    if not matched:
+        raise MapError("%s matches no file that a row names" % arg)
+    return target, pinned.group(2) if pinned else None, matched
+
+
+def stamped_blob(root, digest):
+    """The full name of the blob a lock hash abbreviates, or None when this clone lacks it."""
+    proc = subprocess.run(
+        ["git", "-C", root, "rev-parse", "--verify", "--quiet", digest + "^{blob}"],
+        capture_output=True,
+    )
+    return proc.stdout.decode("ascii").strip() if proc.returncode == 0 else None
+
+
+def cmd_diff(root, args):
+    """Show the rows naming each stale file beside what changed in it since the stamp.
+
+    Re-reading a whole file to confirm one line of prose costs enough that the
+    stamp gets given unread; the diff is the part that can have made a row
+    wrong. The stamped content is found by its hash: any commit that held it
+    will do, and stamp stores it for the case where none did.
+    """
+    if not args:
+        raise MapError("usage: %s diff <path>..." % sys.argv[0])
+    require_map(root)
+    lock = load_lock(root)
+    refs, _, _, _ = load_rows(root, block_files(root))
+    files = scope(root, refs)
+    selected = set()
+    for arg in args:
+        selected |= match_arg(root, files, arg)[2]
+    shown = []
+    for path in sorted(selected):
+        stamped = lock.get(path, set())
+        if files[path] in stamped:
+            continue
+        # The same line check prints, so what stamp needs is in front of the reader.
+        shown.append("%s@%s" % (path, files[path]))
+        print("%-9s %s  [%s]" % ("changed" if stamped else "new", shown[-1], ", ".join(refs[path])))
+        for where in refs[path]:
+            print(read_row(root, where))
+        if not stamped:
+            print("(never stamped, so there is nothing to compare with: read the file)")
+        for digest in sorted(stamped):
+            blob = stamped_blob(root, digest)
+            if blob is None:
+                print(
+                    "(the content stamped as %s is not in this clone's object store, "
+                    "so there is no diff to show: re-read the file)" % digest
+                )
+                continue
+            # literal: a file name may hold wildcards or read as pathspec magic.
+            diff = git(root, "diff", "--no-ext-diff", "--no-color", blob, "--", ":(literal)" + path)
+            print(os.fsdecode(diff), end="")
+    if not shown:
+        print("map: nothing there has changed since its stamp")
+        return 0
+    print(
+        "Once every row shown with a file is right for it, stamp the file as "
+        "listed above, @hash included: %s stamp %s" % (sys.argv[0], shown[0])
+    )
+    return 0
+
+
+def cmd_stamp(root, args):
+    if not args:
+        raise MapError("usage: %s stamp <path>[@hash]..." % sys.argv[0])
+    require_map(root)
+    lock = load_lock(root)
+    refs, _, _, _ = load_rows(root, block_files(root))
+    files = scope(root, refs)
+    selected = set()
+    for arg in args:
+        target, pin, matched = match_arg(root, files, arg)
+        if pin and files.get(target) != pin:
+            raise MapError(
+                "%s no longer hashes to %s; re-read it, then stamp the path `%s check` lists now"
+                % (target, pin, sys.argv[0])
+            )
+        # The message withholds the hash: it must come from the check that
+        # preceded the read, not from whatever the file holds at this moment.
+        if not pin and target in files and files[target] not in lock.get(target, ()):
+            raise MapError(
+                "%s needs the @hash that `%s check` lists for it; without one, a change "
+                "made after you read the file would be stamped unread" % (target, sys.argv[0])
+            )
+        # A directory has no hash to pin, so it may bring in rows that were
+        # just written but not confirm a file that changed under its row:
+        # that would be the cheapest way there is to stamp without looking.
+        changed = sorted(path for path in matched if path in lock and files[path] not in lock[path])
+        if not pin and changed:
+            raise MapError(
+                "%s holds %d file(s) changed since their stamp (%s%s); a directory only "
+                "brings in rows never stamped before, so stamp these one by one as the "
+                "path@hash `%s check` lists" % (
+                    target, len(changed), ", ".join(changed[:3]),
+                    ", ..." if len(changed) > 3 else "", sys.argv[0],
+                )
+            )
+        selected |= matched
+    # Stored so that `diff` can still show what the row was confirmed against
+    # when this content is edited again before any commit has held it.
+    hash_paths(root, sorted(selected), write=True)
+    # An entry whose row or file is gone is dropped here instead of being
+    # reported by check: deleting a row is all it takes to stop tracking a file.
+    updated = {
+        path: digests for path, digests in lock.items()
+        if path in files and path not in selected
+    }
+    updated.update({path: {files[path]} for path in selected})
+    # Drop the losing side of a union merge once the surviving hash is known,
+    # so reverting to that older content later still reads as a change.
+    updated = {
+        path: {files[path]} if files[path] in digests else digests
+        for path, digests in updated.items()
+    }
+    save_lock(root, updated)
+    print("map: stamped %d, dropped %d" % (len(selected), len(set(lock) - set(updated))))
+    return 0
+
+
+def read_row(root, where):
+    """The row that load_rows located as "map/block.md:line".
+
+    A row is one line, but an invariant in MAP.md is prose that wraps, so the
+    indented lines that continue the list item come with it.
+    """
+    name, _, number = where.rpartition(":")
+    with open(os.path.join(root, name), encoding="utf-8") as handle:
+        lines = handle.read().split("\n")
+    end = int(number)
+    while end < len(lines) and lines[end].strip() and lines[end][0] in " \t":
+        end += 1
+    return "\n".join(lines[int(number) - 1:end])
+
+
+def show_row(root, payload):
+    """Hand Claude the rows that name the file of a Read, Edit or Write call.
+
+    That is the file's own row and every row that names it as something its
+    claim rests on: whoever is about to change the file is the one who can
+    break those. Invariants are left out, since MAP.md is already in front of
+    the agent. Claude receives the rows alongside the tool result. A row that
+    cannot be trusted as it stands is still shown, because most edits leave
+    its warning true, but the reason goes first: a caveat that trails the row
+    is read after the row has already been taken in. Never exits 2: that would
+    block the call, and a problem with the map is no reason to stop the work.
+    Problems go to stderr with a non-blocking exit code.
+    """
+    tool_input = payload.get("tool_input")
+    file_path = tool_input.get("file_path") if isinstance(tool_input, dict) else None
+    if not isinstance(file_path, str) or not file_path:
+        return 0
+    try:
+        path = repo_relative(root, file_path)
+    except MapError:
+        return 0
+    try:
+        refs, named, _, repeats = load_rows(root, block_files(root))
+        places = [where for where in refs.get(path, ()) if not where.startswith(MAP_FILE + ":")]
+        if not places:
+            return 0
+        # A row is as good as the least trustworthy file it names, so all of
+        # them are tested, and by the test check applies, so the two cannot
+        # disagree about a row.
+        # literal: a file name may hold wildcards or read as pathspec magic.
+        # icase: on a case-insensitive filesystem git would otherwise echo
+        # back a wrongly cased name that check, listing the tree, never sees.
+        members = sorted({member for where in places for member in named[where]})
+        current = scope(root, members, [":(literal,icase)" + member for member in members])
+        lock = load_lock(root)
+    except MapError as error:
+        print("map: %s" % error, file=sys.stderr)
+        return 1
+    def quoted(paths):
+        return ", ".join("`%s`" % member for member in paths)
+
+    lines = []
+    for where in places:
+        own = named[where][0] == path
+        label = "map row %s (%s)" % ("for this file" if own else "that also names this file", where)
+        orphan = [member for member in named[where] if member not in current]
+        unstamped = [member for member in named[where] if member not in lock]
+        changed = [member for member in named[where] if current.get(member) not in lock.get(member, ())]
+        if orphan:
+            lines.append(
+                "Orphan %s: %s is missing, ignored by git, or not a regular file, so "
+                "nothing keeps the row in step with it; treat it as unverified."
+                % (label, quoted(orphan))
+            )
+        elif unstamped:
+            lines.append(
+                "Unconfirmed %s: no stamp is recorded for %s, so confirm it in the "
+                "source before relying on it." % (label, quoted(unstamped))
+            )
+        elif changed:
+            lines.append(
+                "Stale %s: %s changed after the row was stamped, so where the two "
+                "disagree the source wins." % (label, quoted(changed))
+            )
+        else:
+            lines.append("M" + label[1:] + ":")
+        if own:
+            lines += [
+                "Another row for this file is at %s; only the first is shown." % other
+                for other in repeats.get(path, ())
+            ]
+        lines.append(read_row(root, where))
+    text = "\n".join(lines)
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": text}}))
+    return 0
+
+
+def hook_root(payload):
+    """The mapped repository a hook call is about, or None when there is none.
+
+    The payload's cwd is tried first because it follows Claude into a git
+    worktree, while CLAUDE_PROJECT_DIR keeps naming the checkout the session
+    started in. The variable is the fallback for when Claude has stepped
+    outside the project; the hook's own working directory is not guaranteed
+    to be either, so it comes last.
+    """
+    for start in (payload.get("cwd"), os.environ.get("CLAUDE_PROJECT_DIR"), "."):
+        if not isinstance(start, str) or not start:
+            continue
+        try:
+            root = find_root(start)
+        except MapError:
+            continue
+        if os.path.isfile(os.path.join(root, MAP_FILE)):
+            return root
+    return None
+
+
+def cmd_hook():
+    """Claude Code hook: show a file's rows, block a stop while stale.
+
+    A PreToolUse event gets the rows naming the file of the tool call. Any other
+    event is treated as Stop: exit 2 while the map is stale, but exit 0 when
+    Claude is already continuing because of a stop hook, so an agent that
+    cannot fix the map is not trapped in a loop. Stays silent in repositories
+    that have no map so the hook can be installed globally.
+    """
+    try:
+        payload = json.load(sys.stdin)
+    except ValueError:
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    if payload.get("stop_hook_active"):
+        return 0
+    root = hook_root(payload)
+    if root is None:
+        return 0
+    if payload.get("hook_event_name") == "PreToolUse":
+        return show_row(root, payload)
+    findings = collect(root)
+    if not findings:
+        return 0
+    print(render(findings, MAX_LISTED), file=sys.stderr)
+    return 2
+
+
+def main(argv):
+    # File names need not be valid UTF-8; print them escaped instead of crashing.
+    sys.stdout.reconfigure(errors="backslashreplace")
+    sys.stderr.reconfigure(errors="backslashreplace")
+    command, args = (argv[1], argv[2:]) if len(argv) > 1 else ("", [])
+    try:
+        if command == "hook":
+            return cmd_hook()
+        if command == "init":
+            return cmd_init(find_root())
+        if command == "check":
+            return cmd_check(find_root(), args)
+        if command == "diff":
+            return cmd_diff(find_root(), args)
+        if command == "stamp":
+            return cmd_stamp(find_root(), args)
+    except MapError as error:
+        print("map: %s" % error, file=sys.stderr)
+        return 2
+    print(__doc__.strip(), file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

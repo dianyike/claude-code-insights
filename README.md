@@ -2,7 +2,7 @@
 
 我每天用這些 agent rules 與 skills 做真正的工程，而不是憑感覺 vibe coding。
 
-這個 repo 只放我自己正在用的東西：掛在 Claude Code 上的全域規則，以及我會反覆叫用的 skill。沒在用的就刪掉，所以內容不多。
+這個 repo 只放我自己正在用的東西：掛在 Claude Code 上的全域規則、我會反覆叫用的 skill，以及一個讓專案地圖保持可信的小工具。沒在用的就刪掉，所以內容不多。
 
 ## 為什麼需要這些
 
@@ -49,6 +49,14 @@
 - 內文只寫 Claude 沒有它就會做錯的東西
 - 會靜默失效的 frontmatter 語意，例如 `allowed-tools` 是預先核准而不是限制
 - 完成前在全新的 context 裡驗證，並和關掉 skill 的結果對照
+
+## Tools
+
+| 工具 | 用途 |
+| --- | --- |
+| [`repo-map`](repo-map/README.md) | 讓 AI 寫的專案地圖保持可信：模型寫說明，腳本用 git 雜湊找出哪些說明已經過期。 |
+
+`repo-map` 是單一個 Python 腳本，要複製到用它的專案裡，不是裝在 `~/.claude` 底下。安裝與用法見它自己的 [README](repo-map/README.md)。
 
 ## 安裝
 
