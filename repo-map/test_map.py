@@ -65,19 +65,20 @@ class MapTest(unittest.TestCase):
             self.write("MAP.md", "- [map/core.md](map/core.md): core\n", mode="a")
 
     def finding(self, kind, subject, *flags):
-        """The check line for this kind and subject, or None.
-
-        Changed and new files are listed as path@hash; subject is the path.
-        """
+        """The check line for this kind and subject, or None."""
         for line in self.map("check", "--all", *flags).stdout.splitlines():
             parts = line.split()
-            if len(parts) > 1 and parts[0] == kind and parts[1].partition("@")[0] == subject:
+            if len(parts) > 1 and parts[0] == kind and parts[1] == subject:
                 return line
         return None
 
     def listed(self, path):
-        """The path@hash that check prints for this changed or new file."""
-        return (self.finding("changed", path) or self.finding("new", path)).split()[1]
+        """The path@hash that diff prints for this changed or new file."""
+        for line in self.map("diff", path).stdout.splitlines():
+            parts = line.split()
+            if len(parts) > 1 and parts[0] in ("changed", "new") and parts[1].partition("@")[0] == path:
+                return parts[1]
+        self.fail("diff printed no path@hash for %s" % path)
 
     def test_only_files_with_a_row_are_tracked(self):
         self.assertEqual(self.map("check").stdout.strip(), "map: clean")
@@ -193,12 +194,34 @@ class MapTest(unittest.TestCase):
         self.assertIsNotNone(self.finding("orphan", "map/core.md:4"))
         self.assertIsNotNone(self.finding("new", "src/a.py"))
 
-    def test_malformed_and_duplicate_rows_are_reported(self):
-        self.block("- `src/a.py`: holds a", "- `src/a.py`: again", "- `src/b.py` holds b")
+    def test_malformed_rows_are_reported(self):
+        self.block("- `src/a.py`: holds a", "- `src/b.py` holds b")
         self.map("stamp", ".")
         self.assertEqual(self.map("check").returncode, 1)
-        self.assertIsNotNone(self.finding("duplicate", "map/core.md:4"))
-        self.assertIsNotNone(self.finding("malformed", "map/core.md:5"))
+        self.assertIsNotNone(self.finding("malformed", "map/core.md:4"))
+
+    def test_a_file_may_have_a_row_for_each_claim(self):
+        self.block(
+            "- `src/a.py`: holds a",
+            "- `src/a.py`, `src/b.py`: a relies on b",
+            "- `src/a.py`: a is read once at start-up",
+        )
+        self.assertEqual(self.map("stamp", ".").returncode, 0)
+        self.assertEqual(self.map("check").stdout.strip(), "map: clean")
+
+        # Only the claim that rests on b.py has to be looked at again.
+        self.write("src/b.py", "b = 2\n")
+        self.assertTrue(self.finding("changed", "src/b.py").endswith("[map/core.md:4]"))
+        self.assertIsNone(self.finding("changed", "src/a.py"))
+
+        # A change to a.py puts every one of its rows in doubt, and diff shows them all.
+        self.write("src/a.py", "a = 2\n")
+        self.assertTrue(
+            self.finding("changed", "src/a.py").endswith("[map/core.md:3, map/core.md:4, map/core.md:5]")
+        )
+        shown = self.map("diff", "src/a.py").stdout
+        for row in ("holds a", "a relies on b", "a is read once at start-up"):
+            self.assertIn(row, shown)
 
     def test_a_row_in_another_list_style_is_malformed_not_skipped(self):
         # Skipped in silence, each would leave its file untracked and check clean.
@@ -241,13 +264,6 @@ class MapTest(unittest.TestCase):
         self.write("src/b.py", "b = 2\n")
         self.assertIn("map/core.md:3", self.finding("changed", "src/b.py"))
 
-        # Naming b.py in a row of a.py is not a second row for b.py, nor is
-        # the pair turned round a second row for either.
-        self.block("- `src/a.py`, `src/b.py`: a relies on b", "- `src/b.py`, `src/a.py`: b relies on a")
-        self.assertIsNone(self.finding("duplicate", "map/core.md:4"))
-        self.block("- `src/a.py`, `src/b.py`: a relies on b", "- `src/a.py`: again")
-        self.assertIsNotNone(self.finding("duplicate", "map/core.md:4"))
-
     def test_a_list_of_files_in_any_other_shape_is_malformed(self):
         self.block(
             "- `src/a.py` and `src/b.py`: joined by a word",
@@ -284,8 +300,9 @@ class MapTest(unittest.TestCase):
         # Any number of invariants may name a file that also has a row.
         self.invariants("- `src/b.py`: one rule", "- `src/b.py`: another rule")
         self.block("- `src/b.py`: holds b")
-        self.assertIsNone(self.finding("duplicate", "map/core.md:3"))
-        self.assertEqual(self.map("check", "--all").stdout.count("duplicate"), 0)
+        listed = self.finding("changed", "src/b.py")
+        self.assertIn("map/core.md:3", listed)
+        self.assertEqual(listed.count("MAP.md:"), 2)
 
     def test_only_the_invariants_section_of_the_map_is_read_for_rows(self):
         # The rules show a row as an example, and a list elsewhere in MAP.md
@@ -432,7 +449,29 @@ class MapTest(unittest.TestCase):
         self.assertIn("src/typo.py", result.stderr)
         self.assertEqual(self.read("map/lock.tsv"), before)
 
-    def test_stamp_refuses_a_file_that_changed_after_check_listed_it(self):
+    def test_check_gives_no_hash_so_that_a_stamp_has_to_follow_a_diff(self):
+        self.block("- `src/a.py`: holds a")
+        self.map("stamp", ".")
+        self.write("src/a.py", "a = 2\n")
+        digest = self.git("hash-object", "src/a.py").stdout[:12]
+
+        check = self.map("check")
+        self.assertEqual(check.returncode, 1)
+        self.assertNotIn(digest, check.stdout)
+        # What it does give is the command that shows the rows and the change.
+        self.assertIn(" diff src/a.py", check.stdout)
+        # A stop hook hands Claude the same list, and must not hand it the hash either.
+        stop = self.map("hook", stdin=json.dumps({"hook_event_name": "Stop", "cwd": self.root}))
+        self.assertEqual(stop.returncode, 2)
+        self.assertIn("src/a.py", stop.stderr)
+        self.assertNotIn(digest, stop.stderr)
+
+        shown = self.map("diff", "src/a.py").stdout
+        self.assertIn("src/a.py@" + digest, shown)
+        self.assertEqual(self.map("stamp", "src/a.py@" + digest).returncode, 0)
+        self.assertEqual(self.map("check").returncode, 0)
+
+    def test_stamp_refuses_a_file_that_changed_after_diff_showed_it(self):
         self.block("- `src/a.py`: holds a")
         self.map("stamp", ".")
         self.write("src/a.py", "a = 2\n")
@@ -456,7 +495,7 @@ class MapTest(unittest.TestCase):
         result = self.map("stamp", "src/a.py")
         self.assertEqual(result.returncode, 2)
         self.assertIn("src/a.py", result.stderr)
-        # Handing the hash over here would let a file be stamped without a check.
+        # Handing the hash over here would let a file be stamped without its diff.
         self.assertNotIn(seen.rpartition("@")[2], result.stderr)
         self.assertEqual(self.read("map/lock.tsv"), "")
 
@@ -498,7 +537,7 @@ class MapTest(unittest.TestCase):
         # The stamped a.py was never committed or added: stamp has to keep it.
         self.write("src/a.py", "a = 2\nkept = True\n")
         self.write(magic, "m = 2\n")
-        seen = self.listed("src/a.py")
+        seen = "src/a.py@" + self.git("hash-object", "src/a.py").stdout[:12]
 
         result = self.map("diff", ".")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -508,7 +547,7 @@ class MapTest(unittest.TestCase):
         # b.py still matches its stamp, so there is nothing to show for it.
         self.assertNotIn("src/b.py", result.stdout)
 
-        # The line check prints is repeated, so the stamp can follow the diff.
+        # The file is printed the way stamp takes it, so the stamp can follow the diff.
         self.assertIn(seen, result.stdout)
         self.assertEqual(self.map("stamp", seen).returncode, 0)
         after = self.map("diff", "src/a.py")
@@ -542,13 +581,15 @@ class MapTest(unittest.TestCase):
         self.assertEqual(self.map("stamp", os.path.join(src, "b.py@" + hash_b), cwd=src).returncode, 0)
         self.assertEqual(self.map("check").returncode, 0)
 
-    def test_stamp_accepts_a_path_as_check_lists_it_from_a_subdirectory(self):
+    def test_diff_and_stamp_accept_a_path_as_check_lists_it_from_a_subdirectory(self):
         self.block("- `src/a.py`: holds a")
         src = os.path.join(self.root, "src")
         # check names files from the repository root wherever it runs, and an
-        # agent pastes that into stamp without leaving the directory it is in.
+        # agent pastes that into diff, and what diff prints into stamp,
+        # without leaving the directory it is in.
+        self.assertIn(" src/a.py ", self.map("check", cwd=src).stdout)
         listed = self.listed("src/a.py")
-        self.assertIn(listed, self.map("check", cwd=src).stdout)
+        self.assertIn(listed, self.map("diff", "src/a.py", cwd=src).stdout)
         self.assertEqual(self.map("stamp", listed, cwd=src).returncode, 0)
         self.assertEqual(self.map("check").returncode, 0)
 
@@ -598,21 +639,28 @@ class MapTest(unittest.TestCase):
         self.assertLess(context.index("no stamp is recorded"), context.index("- `src/a.py`: holds a"))
         self.assertNotIn("changed", context)
 
-    def test_hook_points_at_the_other_row_when_a_file_has_two(self):
-        self.block("- `src/a.py`: first", "- `src/b.py`: holds b", "- `src/a.py`: second")
+    def test_hook_shows_all_the_rows_of_a_file_that_has_several(self):
+        self.block("- `src/a.py`: first", "- `src/b.py`, `src/a.py`: b relies on a", "- `src/a.py`: second")
         self.map("stamp", ".")
 
+        # The file's own rows come first, in the order they are written.
         shown = self.pre_tool(os.path.join(self.root, "src/a.py"))
         context = json.loads(shown.stdout)["hookSpecificOutput"]["additionalContext"]
-        note = "Another row for this file is at map/core.md:5; only the first is shown."
-        self.assertLess(context.index(note), context.index("- `src/a.py`: first"))
-        self.assertNotIn("- `src/a.py`: second", context)
+        self.assertEqual(context, "\n".join((
+            "Map row for this file (map/core.md:3):",
+            "- `src/a.py`: first",
+            "Map row for this file (map/core.md:5):",
+            "- `src/a.py`: second",
+            "Map row that also names this file (map/core.md:4):",
+            "- `src/b.py`, `src/a.py`: b relies on a",
+        )))
 
-        # b.py has a single row, so the duplicate elsewhere is not its business.
+        # b.py is named by one row only, so a.py's others are not its business.
         single = self.pre_tool(os.path.join(self.root, "src/b.py"))
         context = json.loads(single.stdout)["hookSpecificOutput"]["additionalContext"]
-        self.assertIn("- `src/b.py`: holds b", context)
-        self.assertNotIn("map/core.md:5", context)
+        self.assertEqual(
+            context, "Map row for this file (map/core.md:4):\n- `src/b.py`, `src/a.py`: b relies on a"
+        )
 
     def test_hook_shows_every_row_that_names_the_file(self):
         self.write("src/c.py", "c = 1\n")

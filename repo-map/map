@@ -13,9 +13,10 @@ Only files that a row or an invariant names are tracked.
                        --cached judges the index, what the next commit will hold,
                        instead of the working tree
   map diff <path>...   show the rows that name each stale file beside what has
-                       changed in it since they were stamped
+                       changed in it since they were stamped, and the path@hash
+                       that stamp takes for it
   map stamp <path>...  record that the rows naming these files match their content;
-                       a file is given as path@hash, the way check prints it, so
+                       a file is given as path@hash, which only diff prints, so
                        one changed since is refused; a directory is given bare
                        and may only bring in rows that were never stamped
   map hook             Claude Code hook: as PreToolUse, show the rows that name
@@ -64,8 +65,8 @@ RULES = RULES_BEGIN + """ `{map} init` rewrites everything up to map:rules:end
 when the script's rules change, so an edit made in here is lost -->
 ## Using this map
 
-This file is the overview. `map/<block>.md` holds one row for each file that
-has something worth knowing before you touch it; read the block for the area
+This file is the overview. `map/<block>.md` holds rows for the files that
+have something worth knowing before you touch them; read the block for the area
 you are about to work in. A row describes the files it names as they were
 when last stamped, so run `{map} check` before relying on rows: a path it
 lists has changed since, and the source wins over every row it is listed with.
@@ -84,9 +85,11 @@ every edit: a row rewritten for half-finished code is wasted work. Run
 row that names the file beside what has changed in it since they were
 stamped; where there is no diff to show, as for a file never stamped, read
 the file instead. Fix those rows, or delete one when nothing in it is still
-worth keeping, then run `{map} stamp` with the path exactly as listed,
-`@hash` included. The hash is the content `check` saw: `stamp` refuses a file
-given without one, and a file that changed after you looked. Stamping records
+worth keeping, then run `{map} stamp` with the path as `diff` printed it,
+`@hash` included. The hash is the content `diff` showed you, and `check` gives
+none, so that no file is stamped before its rows and its changes were put in
+front of you: `stamp` refuses a file given without one, and a file that
+changed after you looked. Stamping records
 "every row that names this file matches this content", so never stamp a file
 whose changes you have not read.
 
@@ -97,14 +100,21 @@ A row is one line in a block file:
 
     - `path/from/repo/root`: what it is for. ⚠ what breaks if you get it wrong.
 
+A row makes one claim. A file with several things worth knowing gets several
+rows, so that each can be checked against a diff on its own: a row that packs
+many claims has to be re-read whole whenever any one of them might have broken.
+
 When what a row says also rests on other files, name them after its own. The
 row then goes stale when any of them changes, and is shown to whoever touches
-any of them:
+any of them, so name only the files this one claim rests on:
 
     - `path/a`, `path/b`: how a relies on b. ⚠ what breaks if b stops doing it.
 
 Write only what a tool cannot derive. Symbols, imports, and the file tree are
 one search away and go stale when copied here; intent and traps are not.
+Name a constant or a setting instead of copying its value: the value is read
+from the source in one step, and a row that copies it has to be rewritten
+every time it is tuned.
 Write what stays true for as long as the code does: a TODO, a plan, or a
 ticket number outlives its reason and reads as an order to the next reader.
 When files enforce an invariant, open it with them under `## Invariants`, the
@@ -301,15 +311,14 @@ def invariant_lines(root, index=None):
 def load_rows(root, blocks, index=None):
     """Read every row, and every invariant that opens the way a row does.
 
-    Returns (refs, named, findings, repeats). refs maps a path to the places,
-    each a "map/block.md:line", that name it; named maps a place back to the
-    paths it names. The first path of a row in a block file is the file the
-    row belongs to: its place leads that file's refs, and a file may have only
-    one such row. The first is the one kept; repeats maps a path to where its
-    later rows are, so the hook can name them from this same scan. An
-    invariant belongs to no file, so any number may name the same one.
+    Returns (refs, named, findings). refs maps a path to the places, each a
+    "map/block.md:line", that name it; named maps a place back to the paths it
+    names. The first path of a row in a block file is the file the row belongs
+    to. A file may have any number of rows, one for each claim made about it:
+    their places lead that file's refs, in the order they are written, ahead
+    of the rows of other files that name it. An invariant belongs to no file.
     """
-    refs, named, own, findings, repeats = {}, {}, {}, [], {}
+    refs, named, findings, owned = {}, {}, [], Counter()
     sources = [(name, enumerate(read_text(root, name, index), 1)) for name in blocks]
     sources.append((MAP_FILE, invariant_lines(root, index)))
     for name, lines in sources:
@@ -323,17 +332,15 @@ def load_rows(root, blocks, index=None):
                 continue
             paths = list(dict.fromkeys(ROW_PATH.findall(match.group(1))))
             owner = paths[0] if name != MAP_FILE else None
-            if owner in own:
-                findings.append(("duplicate", where, "`%s` already has a row at %s" % (owner, own[owner])))
-                repeats.setdefault(owner, []).append(where)
-                continue
-            if owner is not None:
-                own[owner] = where
             named[where] = paths
             for path in paths:
                 places = refs.setdefault(path, [])
-                places.insert(0 if path == owner else len(places), where)
-    return refs, named, findings, repeats
+                if path == owner:
+                    places.insert(owned[path], where)
+                    owned[path] += 1
+                else:
+                    places.append(where)
+    return refs, named, findings
 
 
 def link_findings(root, blocks, index=None):
@@ -361,7 +368,7 @@ def collect(root, cached=False):
     index = staged(root) if cached else None
     require_map(root, index)
     lock, blocks = load_lock(root, index), block_files(root, index)
-    refs, _, findings, _ = load_rows(root, blocks, index)
+    refs, _, findings = load_rows(root, blocks, index)
     files = scope(root, refs, index=index)
     findings = findings + link_findings(root, blocks, index)
     absent = "not staged, or not a regular file" if cached else "missing, ignored by git, or not a regular file"
@@ -371,14 +378,15 @@ def collect(root, cached=False):
         if path not in files
         for where in refs[path]
     ]
-    # The hash is what this check saw, so stamp can refuse content it did not.
+    # No hash is given here: stamp takes the one diff prints, so a file cannot
+    # be stamped before its rows and its changes have been shown.
     findings += [
-        ("changed", "%s@%s" % (path, files[path]), ", ".join(refs[path]))
+        ("changed", path, ", ".join(refs[path]))
         for path in sorted(files)
         if path in lock and files[path] not in lock[path]
     ]
     findings += [
-        ("new", "%s@%s" % (path, files[path]), ", ".join(refs[path]))
+        ("new", path, ", ".join(refs[path]))
         for path in sorted(files)
         if path not in lock
     ]
@@ -394,8 +402,8 @@ def render(findings, limit, cached=False):
     if len(shown) < len(findings):
         lines.append("... %d more; `%s check --all` lists them" % (len(findings) - len(shown), sys.argv[0]))
     if cached:
-        # No stamp command here: stamp records the working tree, and the
-        # hashes above are the staged ones, which need not be the same.
+        # No diff command here: diff and stamp work on the working tree, and
+        # what was judged is the index, which need not be the same.
         lines.append(
             "This judged the index, which is what the commit will hold. Run `%s check` "
             "to judge the working tree and settle what it lists; once that is clean, "
@@ -403,17 +411,17 @@ def render(findings, limit, cached=False):
             % (sys.argv[0], MAP_FILE, MAP_DIR)
         )
         return "\n".join(lines)
-    stampable = [subject for kind, subject, _ in findings if kind in NEEDS_STAMP]
-    if stampable:
+    stale = [subject for kind, subject, _ in findings if kind in NEEDS_STAMP]
+    if stale:
         # Agents copy what they are shown, so show a command.
         lines.append(
             "For each changed/new path: `%s diff <path>` shows the rows that name it, "
             "which are the places in brackets, beside what changed in the file since "
             "they were stamped (a new path has no stamp, so read the file). Fix those "
             "rows (delete one when nothing in it is still worth keeping), then stamp "
-            "the file with the second column copied whole, @hash included, so that a "
-            "file changed after this check is refused: %s stamp %s"
-            % (sys.argv[0], sys.argv[0], stampable[0])
+            "the file as diff printed it, @hash included. This list gives no hash, so "
+            "that no file is stamped before its diff was shown: %s diff %s"
+            % (sys.argv[0], sys.argv[0], stale[0])
         )
     return "\n".join(lines)
 
@@ -525,7 +533,7 @@ def cmd_diff(root, args):
         raise MapError("usage: %s diff <path>..." % sys.argv[0])
     require_map(root)
     lock = load_lock(root)
-    refs, _, _, _ = load_rows(root, block_files(root))
+    refs, _, _ = load_rows(root, block_files(root))
     files = scope(root, refs)
     selected = set()
     for arg in args:
@@ -535,7 +543,8 @@ def cmd_diff(root, args):
         stamped = lock.get(path, set())
         if files[path] in stamped:
             continue
-        # The same line check prints, so what stamp needs is in front of the reader.
+        # The line check prints, with the hash of the content shown below it:
+        # this is the only place a reader is given what stamp needs.
         shown.append("%s@%s" % (path, files[path]))
         print("%-9s %s  [%s]" % ("changed" if stamped else "new", shown[-1], ", ".join(refs[path])))
         for where in refs[path]:
@@ -568,22 +577,22 @@ def cmd_stamp(root, args):
         raise MapError("usage: %s stamp <path>[@hash]..." % sys.argv[0])
     require_map(root)
     lock = load_lock(root)
-    refs, _, _, _ = load_rows(root, block_files(root))
+    refs, _, _ = load_rows(root, block_files(root))
     files = scope(root, refs)
     selected = set()
     for arg in args:
         target, pin, matched = match_arg(root, files, arg)
         if pin and files.get(target) != pin:
             raise MapError(
-                "%s no longer hashes to %s; re-read it, then stamp the path `%s check` lists now"
+                "%s no longer hashes to %s; run `%s diff` on it again, then stamp the path that prints"
                 % (target, pin, sys.argv[0])
             )
-        # The message withholds the hash: it must come from the check that
-        # preceded the read, not from whatever the file holds at this moment.
+        # The message withholds the hash: it must come from the diff that
+        # showed the change, not from whatever the file holds at this moment.
         if not pin and target in files and files[target] not in lock.get(target, ()):
             raise MapError(
-                "%s needs the @hash that `%s check` lists for it; without one, a change "
-                "made after you read the file would be stamped unread" % (target, sys.argv[0])
+                "%s needs the @hash that `%s diff` prints for it; without one, the file "
+                "would be stamped before its rows and its changes were shown" % (target, sys.argv[0])
             )
         # A directory has no hash to pin, so it may bring in rows that were
         # just written but not confirm a file that changed under its row:
@@ -593,7 +602,7 @@ def cmd_stamp(root, args):
             raise MapError(
                 "%s holds %d file(s) changed since their stamp (%s%s); a directory only "
                 "brings in rows never stamped before, so stamp these one by one as the "
-                "path@hash `%s check` lists" % (
+                "path@hash `%s diff` prints" % (
                     target, len(changed), ", ".join(changed[:3]),
                     ", ..." if len(changed) > 3 else "", sys.argv[0],
                 )
@@ -638,7 +647,7 @@ def read_row(root, where):
 def show_row(root, payload):
     """Hand Claude the rows that name the file of a Read, Edit or Write call.
 
-    That is the file's own row and every row that names it as something its
+    Those are the file's own rows and every row that names it as something its
     claim rests on: whoever is about to change the file is the one who can
     break those. Invariants are left out, since MAP.md is already in front of
     the agent. Claude receives the rows alongside the tool result. A row that
@@ -657,7 +666,7 @@ def show_row(root, payload):
     except MapError:
         return 0
     try:
-        refs, named, _, repeats = load_rows(root, block_files(root))
+        refs, named, _ = load_rows(root, block_files(root))
         places = [where for where in refs.get(path, ()) if not where.startswith(MAP_FILE + ":")]
         if not places:
             return 0
@@ -701,11 +710,6 @@ def show_row(root, payload):
             )
         else:
             lines.append("M" + label[1:] + ":")
-        if own:
-            lines += [
-                "Another row for this file is at %s; only the first is shown." % other
-                for other in repeats.get(path, ())
-            ]
         lines.append(read_row(root, where))
     text = "\n".join(lines)
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": text}}))
