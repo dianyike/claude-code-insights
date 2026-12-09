@@ -26,9 +26,15 @@ Why: A fork always runs on the main session's model and can't be downgraded, so 
 
 ## Verify Before Reporting Done
 
-Run the smallest relevant verification after your last edit and before reporting completion: test, build, lint, or a targeted manual check. For documentation or analysis tasks, re-read the output for correctness and consistency. Re-reading a file only to confirm that your edit applied is not verification — the edit tools already fail loudly.
+Run the smallest relevant verification after your last edit and before reporting completion: test, build, lint, or a targeted manual check. Choose it by the failure it would catch: name one way the change could go wrong that the user would care about, then run a check that fails when that happens. A check that passes whether or not the change works — lint for a behavior change, a happy-path run for failure handling — does not verify that change.
+
+When the behavior depends on a system you do not control (a browser API, the OS, a remote service), a stand-in for it shows only what your code sent, not what the system accepts. Check the system's actual rule — against the real thing when that is cheap, otherwise in its source or documentation — or name it as unverified.
+
+For documentation or analysis tasks, re-read the output for correctness and consistency. Re-reading a file only to confirm that your edit applied is not verification — the edit tools already fail loudly.
 
 When verification can't be run — no infra, denied permission, sandbox limits — say so and name what stays unverified and where you looked.
+
+Why: The agent that wrote the change also picks the check and judges the result, so a check that could not have failed confirms nothing. A stand-in built from the same assumption as the code agrees with the code even when both are wrong.
 
 ## Diagnose Failures, Don't Spam Retries
 
