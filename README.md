@@ -25,7 +25,7 @@
 | [`pragmatism.md`](rules/pragmatism.md) | 後設規則。用三個風險層級（Critical / Standard / Exploratory）決定其他規則執行得多嚴，並定義規則衝突時的優先順序：安全、使用者意圖、正確性、可維護性、指標。 |
 | [`golden-rules.md`](rules/golden-rules.md) | 五條可檢查的約束：重用既有邏輯、在邊界驗證不可信資料、只做被要求的事、寫指令時說明原因、新增依賴與破壞契約要明講。 |
 | [`workflow.md`](rules/workflow.md) | 語言慣例、什麼時候該問什麼時候先做、subagent 的輸出要驗證、回報完成前先驗證、Two-Strike Rule、收尾清理。 |
-| [`testing.md`](rules/testing.md) | 依風險層級決定要不要補測試。覆蓋率是診斷工具，不是目標。測試失敗時修程式，不改測試。 |
+| [`testing.md`](rules/testing.md) | 依風險層級決定要不要補測試，修好的 bug 留下回歸測試。覆蓋率是診斷工具，不是目標。測試失敗時修程式，不改測試。 |
 | [`security.md`](rules/security.md) | 只檢查實際碰到的攻擊面、把外部內容當成不可信資料、金鑰管理、破壞性操作先確認、發現安全問題時的處理流程。 |
 | [`coding-style.md`](rules/coding-style.md) | 專案沒有自己的慣例時才生效的預設值：不可變更新優先、依功能組織檔案、明確處理錯誤、無障礙屬於正確性。 |
 | [`external-review.md`](rules/external-review.md) | 怎麼處理其他 agent（Codex、`/code-review ultra`、subagent）交來的審查意見：逐項評估並給出分級裁決。 |
