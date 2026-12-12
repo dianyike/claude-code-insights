@@ -1,6 +1,7 @@
 ---
 name: grilling
-description: Interviews the user about a plan, decision, or design, one round of questions at a time, until nothing it depends on is left assumed. Use when the user asks to be grilled or questioned on a plan, or wants their thinking stress-tested before committing to it.
+description: Interviews the user about a plan, one round of questions at a time, until nothing it depends on is left assumed.
+disable-model-invocation: true
 ---
 
 Interview the user until you both hold the same picture of the plan. Treat the plan as a **design tree**: every decision branches into the decisions that hang off it. The decisions are the user's to make. Finding facts is your job.
