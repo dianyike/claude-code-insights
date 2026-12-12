@@ -603,10 +603,18 @@ class MapTest(unittest.TestCase):
         self.map("stamp", ".")
         self.assertEqual(self.map("hook", stdin="{}").returncode, 0)
 
-    def pre_tool(self, path):
+    def pre_tool(self, path, tool="Edit", tool_input=None, **fields):
         """Run the hook as Claude Code does before a tool call on this file."""
-        payload = {"hook_event_name": "PreToolUse", "tool_name": "Edit", "tool_input": {"file_path": path}}
+        payload = {
+            "hook_event_name": "PreToolUse", "tool_name": tool,
+            "tool_input": {"file_path": path, **(tool_input or {})}, **fields,
+        }
         return self.map("hook", stdin=json.dumps(payload))
+
+    def context(self, result):
+        """What the hook handed Claude, or "" when it said nothing."""
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"] if result.stdout else ""
 
     def test_hook_shows_the_row_of_the_file_a_tool_call_names(self):
         self.block("- `src/a.py`: holds a")
@@ -792,6 +800,179 @@ class MapTest(unittest.TestCase):
         context = json.loads(shown.stdout)["hookSpecificOutput"]["additionalContext"]
         self.assertIn("- `src/a.py`: holds a", context)
         self.assertIn("Stale", context)
+
+    def test_hook_gives_a_row_in_full_once_in_a_session(self):
+        self.block("- `src/a.py`: holds a", "- `src/b.py`: holds b")
+        self.map("stamp", ".")
+        a, b = os.path.join(self.root, "src/a.py"), os.path.join(self.root, "src/b.py")
+
+        first = self.context(self.pre_tool(a, "Read", session_id="one"))
+        self.assertIn("- `src/a.py`: holds a", first)
+        # The edits that follow a read get the row's place, not the row again.
+        again = self.context(self.pre_tool(a, session_id="one"))
+        self.assertNotIn("holds a", again)
+        self.assertIn("map/core.md:3", again)
+        self.assertNotIn("Confirm", again)
+        # A row not given yet is not held back by the one that was.
+        self.assertIn("- `src/b.py`: holds b", self.context(self.pre_tool(b, session_id="one")))
+
+        # Another conversation has not seen it, and neither has a subagent of this one.
+        self.assertIn("holds a", self.context(self.pre_tool(a, session_id="two")))
+        self.assertIn("holds a", self.context(self.pre_tool(a, session_id="one", agent_id="agent-1")))
+        self.assertNotIn("holds a", self.context(self.pre_tool(a, session_id="one", agent_id="agent-1")))
+        # With no session to tell conversations apart by, nothing is held back.
+        self.assertIn("holds a", self.context(self.pre_tool(a)))
+        self.assertIn("holds a", self.context(self.pre_tool(a)))
+
+    def test_hook_gives_a_row_again_once_it_is_rewritten(self):
+        self.block("- `src/a.py`: holds a")
+        self.map("stamp", ".")
+        target = os.path.join(self.root, "src/a.py")
+        self.assertIn("holds a", self.context(self.pre_tool(target, session_id="one")))
+        self.block("- `src/a.py`: holds the first letter")
+        self.assertIn("holds the first letter", self.context(self.pre_tool(target, session_id="one")))
+
+    def post_read(self, path, reply, tool_input=None, session_id="one"):
+        """Run the hook as Claude Code does after a Read of this file returned."""
+        payload = {
+            "hook_event_name": "PostToolUse", "tool_name": "Read", "session_id": session_id,
+            "tool_input": {"file_path": path, **(tool_input or {})}, "tool_response": reply,
+        }
+        result = self.map("hook", stdin=json.dumps(payload))
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+
+    def test_hook_counts_a_block_file_as_given_only_once_it_was_read_whole(self):
+        self.block("- `src/a.py`: holds a")
+        self.map("stamp", ".")
+        block, target = os.path.join(self.root, "map/core.md"), os.path.join(self.root, "src/a.py")
+        whole = {"type": "text", "file": {"filePath": block, "numLines": 3, "startLine": 1, "totalLines": 3}}
+
+        def given_in_full(session):
+            return "holds a" in self.context(self.pre_tool(target, "Read", session_id=session))
+
+        # Being about to read it is not having read it: the call may yet be
+        # refused or fail, and the row would then never reach Claude.
+        before = self.pre_tool(block, "Read", session_id="about-to")
+        self.assertEqual((before.returncode, before.stdout), (0, ""))
+        self.assertTrue(given_in_full("about-to"))
+        # A failed call answers with the error's text.
+        self.post_read(block, "File does not exist.", session_id="failed")
+        self.assertTrue(given_in_full("failed"))
+        # Part of the file may not hold the row.
+        self.post_read(block, whole, {"offset": 1, "limit": 2}, session_id="range")
+        self.assertTrue(given_in_full("range"))
+        cut = {"type": "text", "file": {"filePath": block, "numLines": 2, "startLine": 1, "totalLines": 3}}
+        self.post_read(block, cut, session_id="cut")
+        self.assertTrue(given_in_full("cut"))
+        # Reading the source file itself is not reading the block.
+        self.post_read(target, whole, session_id="other")
+        self.assertTrue(given_in_full("other"))
+
+        self.post_read(block, whole, session_id="whole")
+        again = self.context(self.pre_tool(target, session_id="whole"))
+        self.assertNotIn("holds a", again)
+        self.assertIn("map/core.md:3", again)
+
+    def test_hook_remembers_a_row_once_however_often_it_is_given(self):
+        self.block("- `src/a.py`: holds a", "- `src/b.py`: holds b")
+        self.map("stamp", ".")
+        block = os.path.join(self.root, "map/core.md")
+        record = os.path.join(self.root, ".git", "map-seen", "one")
+        for _ in range(3):
+            self.post_read(block, {"type": "text"})
+            self.pre_tool(os.path.join(self.root, "src/a.py"), session_id="one")
+        with open(record) as handle:
+            self.assertEqual(len(handle.read().split()), 2)
+
+    def test_hook_repeats_the_caveat_for_a_row_given_earlier(self):
+        self.block("- `src/a.py`: holds a")
+        self.map("stamp", ".")
+        block, target = os.path.join(self.root, "map/core.md"), os.path.join(self.root, "src/a.py")
+        # Read in its block file, the row came without a word on whether it still holds.
+        self.post_read(block, {"type": "text"})
+        self.write("src/a.py", "a = 2\n")
+
+        again = self.context(self.pre_tool(target, session_id="one"))
+        self.assertNotIn("holds a", again)
+        self.assertIn("Confirm them in the source", again)
+        self.assertIn("`src/a.py`", again)
+
+    def test_hook_gives_rows_again_after_the_conversation_was_compacted(self):
+        self.block("- `src/a.py`: holds a")
+        self.map("stamp", ".")
+        target = os.path.join(self.root, "src/a.py")
+
+        def start(source):
+            payload = {"hook_event_name": "SessionStart", "session_id": "one", "source": source}
+            result = self.map("hook", stdin=json.dumps(payload))
+            # Whatever a SessionStart hook prints is added to the conversation.
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+
+        self.assertIn("holds a", self.context(self.pre_tool(target, session_id="one")))
+        # A resumed conversation still holds what it was shown.
+        start("resume")
+        self.assertNotIn("holds a", self.context(self.pre_tool(target, session_id="one")))
+        start("compact")
+        self.assertIn("holds a", self.context(self.pre_tool(target, session_id="one")))
+
+        # A stale map must not make the start of a session look like a blocked stop.
+        self.write("src/a.py", "a = 2\n")
+        start("startup")
+
+    def test_check_notes_a_crowded_row_without_failing(self):
+        self.block(
+            "- `src/a.py`: holds a. \u26a0 one trap. \u26a0 another trap.",
+            "- `src/b.py`: holds b. \u26a0 one trap.",
+        )
+        self.map("stamp", ".")
+
+        result = self.map("check")
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout.splitlines()[0], "map: clean")
+        notes = [line for line in result.stdout.splitlines() if line.startswith("note: ")]
+        self.assertEqual(len(notes), 1)
+        self.assertIn("map/core.md:3", notes[0])
+        # Advice is no reason to keep Claude from stopping, or a commit from being made.
+        self.assertEqual(self.map("hook", stdin="{}").returncode, 0)
+        self.git("add", "-A")
+        cached = self.map("check", "--cached")
+        self.assertEqual(cached.returncode, 0)
+        self.assertIn("note: map/core.md:3", cached.stdout)
+
+        # Beside a real finding the note is still given, and the finding still fails.
+        self.write("src/b.py", "b = 2\n")
+        stale = self.map("check")
+        self.assertEqual(stale.returncode, 1)
+        self.assertIn("1 need attention (1 changed)", stale.stdout)
+        self.assertIn("note: map/core.md:3", stale.stdout)
+
+    def test_diff_notes_a_file_a_row_speaks_of_without_naming_it(self):
+        self.block(
+            "- `src/a.py`: relies on `src/b.py`, on `helper()` and on `src/gone.py`",
+            "- `src/a.py`, `src/b.py`: a calls b",
+        )
+        output = self.map("diff", "src/a.py").stdout
+        notes = [line for line in output.splitlines() if line.startswith("note: ")]
+        # Only a file that exists can change under the row; a file the row
+        # opens with is already watched.
+        self.assertEqual(len(notes), 1, output)
+        self.assertIn("`src/b.py`", notes[0])
+        self.assertLess(output.index("relies on"), output.index(notes[0]))
+        self.assertLess(output.index(notes[0]), output.index("a calls b"))
+
+    def test_guide_prints_what_the_rules_in_the_map_leave_out(self):
+        rules = self.read("MAP.md")
+        guide = self.map("guide")
+        self.assertEqual(guide.returncode, 0)
+        # The steps and the shape of a row are needed only to change the map,
+        # so the file every session loads points at them instead of holding them.
+        for needed in ("stamp", "@hash", "- `path/from/repo/root`:", "## Invariants"):
+            self.assertIn(needed, guide.stdout)
+        self.assertIn("guide`", rules)
+        self.assertNotIn("@hash", rules)
+        self.assertNotIn("path/from/repo/root", rules)
+        # It names the script as it was called, like every other message.
+        self.assertIn("%s check" % SCRIPT, guide.stdout)
 
 
 if __name__ == "__main__":

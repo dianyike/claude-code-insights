@@ -19,16 +19,24 @@ Only files that a row or an invariant names are tracked.
                        a file is given as path@hash, which only diff prints, so
                        one changed since is refused; a directory is given bare
                        and may only bring in rows that were never stamped
+  map guide            print how to bring the map up to date and how to write a
+                       row: what MAP.md leaves out because only that work needs it
   map hook             Claude Code hook: as PreToolUse, show the rows that name
-                       the file of the tool call; as Stop, block once while stale
+                       the file of the tool call, once in a session; as
+                       PostToolUse, count a block file read whole as its rows
+                       shown; as Stop, block once while stale; as SessionStart,
+                       forget which rows a compacted or cleared conversation
+                       was shown
 """
 
+import hashlib
 import io
 import json
 import os
 import re
 import subprocess
 import sys
+import time
 from collections import Counter
 
 MAP_FILE = "MAP.md"
@@ -56,6 +64,18 @@ BLOCK_LINK = re.compile(r"(?<![\w./-])(?:\./)?(" + MAP_DIR + r"/[\w.-]+\.md)")
 LOCK_HASH = re.compile(rb"[0-9a-f]{%d}" % HASH_LEN)
 PINNED = re.compile(r"(.+)@([0-9a-f]{%d})" % HASH_LEN)
 NEEDS_STAMP = ("changed", "new")
+# Findings that say how a row could be better, not that it cannot be trusted:
+# check prints them and still exits 0, and a Stop hook does not block on them.
+ADVICE = ("crowded",)
+WARNING = "⚠"
+# Under the git directory, which is never tracked: for each conversation, the
+# rows the hook has handed it. One left by a session that ended is deleted
+# after this many days.
+SEEN_DIR = "map-seen"
+SEEN_DAYS = 7
+SEEN_NAME = re.compile(r"[\w-]{1,128}")
+# Read has cut lines longer than this short, and a row cut short was not given.
+READ_LINE = 2000
 
 RULES_BEGIN = "<!-- map:rules:begin"
 RULES_END = "<!-- map:rules:end -->"
@@ -81,7 +101,17 @@ mentions a problem your task does not touch, leave the problem alone.
 
 Update the map once your change has settled, before you commit, not after
 every edit: a row rewritten for half-finished code is wasted work. Run
-`{map} check`. For each path it lists, run `{map} diff` on it to see every
+`{map} guide` first: it tells how to bring the rows `check` lists up to date
+and how a row is written. Read it as well before you add a row, which a file
+earns when you learn something about it that its name and a search would not
+reveal. Most files need none.
+""" + RULES_END
+
+# Only the work of changing the map needs this, so `guide` prints it and
+# MAP.md, which every session loads whole, only says where to find it.
+GUIDE = """Bringing the map up to date
+
+Run `{map} check`. For each path it lists, run `{map} diff` on it to see every
 row that names the file beside what has changed in it since they were
 stamped; where there is no diff to show, as for a file never stamped, read
 the file instead. Fix those rows, or delete one when nothing in it is still
@@ -96,6 +126,8 @@ whose changes you have not read.
 Only files a row names are tracked, so add a row when you learn something
 about a file that its name and a search would not reveal. Most files need none.
 
+Writing a row
+
 A row is one line in a block file:
 
     - `path/from/repo/root`: what it is for. ⚠ what breaks if you get it wrong.
@@ -103,6 +135,7 @@ A row is one line in a block file:
 A row makes one claim. A file with several things worth knowing gets several
 rows, so that each can be checked against a diff on its own: a row that packs
 many claims has to be re-read whole whenever any one of them might have broken.
+`check` adds a note, without failing, for a row that holds more than one ⚠.
 
 When what a row says also rests on other files, name them after its own. The
 row then goes stale when any of them changes, and is shown to whoever touches
@@ -119,7 +152,7 @@ Write what stays true for as long as the code does: a TODO, a plan, or a
 ticket number outlives its reason and reads as an order to the next reader.
 When files enforce an invariant, open it with them under `## Invariants`, the
 way a row opens, so `check` lists the invariant when one of them changes.
-""" + RULES_END
+"""
 
 MAP_TEMPLATE = """# Repo map
 
@@ -313,7 +346,8 @@ def load_rows(root, blocks, index=None):
 
     Returns (refs, named, findings). refs maps a path to the places, each a
     "map/block.md:line", that name it; named maps a place back to the paths it
-    names. The first path of a row in a block file is the file the row belongs
+    names. findings holds the rows that are malformed, and as ADVICE the ones
+    that are crowded. The first path of a row in a block file is the file the row belongs
     to. A file may have any number of rows, one for each claim made about it:
     their places lead that file's refs, in the order they are written, ahead
     of the rows of other files that name it. An invariant belongs to no file.
@@ -333,6 +367,14 @@ def load_rows(root, blocks, index=None):
             paths = list(dict.fromkeys(ROW_PATH.findall(match.group(1))))
             owner = paths[0] if name != MAP_FILE else None
             named[where] = paths
+            # A row has room for one warning, so a second is a second claim.
+            # An invariant is prose and is left alone.
+            if owner and line.count(WARNING) > 1:
+                findings.append((
+                    "crowded", where,
+                    "holds %d %s; a row makes one claim, so give each its own row, "
+                    "naming only the files that claim rests on" % (line.count(WARNING), WARNING),
+                ))
             for path in paths:
                 places = refs.setdefault(path, [])
                 if path == owner:
@@ -391,6 +433,14 @@ def collect(root, cached=False):
         if path not in lock
     ]
     return findings
+
+
+def judged(findings):
+    """Split findings into those that make the map untrustworthy and the ADVICE."""
+    return (
+        [finding for finding in findings if finding[0] not in ADVICE],
+        [finding for finding in findings if finding[0] in ADVICE],
+    )
 
 
 def render(findings, limit, cached=False):
@@ -488,12 +538,14 @@ def cmd_check(root, args):
     if any(arg not in ("--all", "--cached") for arg in args):
         raise MapError("usage: %s check [--all] [--cached]" % sys.argv[0])
     cached = "--cached" in args
-    findings = collect(root, cached)
-    if not findings:
+    findings, advice = judged(collect(root, cached))
+    if findings:
+        print(render(findings, None if "--all" in args else MAX_LISTED, cached))
+    else:
         print("map: clean")
-        return 0
-    print(render(findings, None if "--all" in args else MAX_LISTED, cached))
-    return 1
+    for _, where, detail in advice:
+        print("note: %s %s" % (where, detail))
+    return 1 if findings else 0
 
 
 def match_arg(root, files, arg):
@@ -533,11 +585,17 @@ def cmd_diff(root, args):
         raise MapError("usage: %s diff <path>..." % sys.argv[0])
     require_map(root)
     lock = load_lock(root)
-    refs, _, _ = load_rows(root, block_files(root))
+    refs, named, _ = load_rows(root, block_files(root))
     files = scope(root, refs)
     selected = set()
     for arg in args:
         selected |= match_arg(root, files, arg)[2]
+    rows = {where: read_row(root, where) for path in selected for where in refs[path]}
+    # A file a row speaks of in its text but does not open with is one whose
+    # changes never bring the row back here. Whether the claim rests on it is
+    # the author's call, so this is said beside the row and nothing more.
+    spoken = {where: set(ROW_PATH.findall(row)) - set(named[where]) for where, row in rows.items()}
+    unnamed = scope(root, set().union(*spoken.values()))
     shown = []
     for path in sorted(selected):
         stamped = lock.get(path, set())
@@ -548,7 +606,13 @@ def cmd_diff(root, args):
         shown.append("%s@%s" % (path, files[path]))
         print("%-9s %s  [%s]" % ("changed" if stamped else "new", shown[-1], ", ".join(refs[path])))
         for where in refs[path]:
-            print(read_row(root, where))
+            print(rows[where])
+            for other in sorted(spoken[where] & set(unnamed)):
+                print(
+                    "note: this row speaks of `%s` but does not open with it, so a change "
+                    "to that file leaves the row unchecked; name it if the claim rests on it"
+                    % other
+                )
         if not stamped:
             print("(never stamped, so there is nothing to compare with: read the file)")
         for digest in sorted(stamped):
@@ -644,6 +708,72 @@ def read_row(root, where):
     return "\n".join(lines[int(number) - 1:end])
 
 
+def seen_file(root, payload):
+    """Where the rows already handed to this conversation are kept, or None.
+
+    A subagent has a context of its own, so it has a file of its own. Without
+    a session id there is nothing to tell conversations apart by, and every
+    call shows every row, as it did before rows were remembered.
+    """
+    session, agent = payload.get("session_id"), payload.get("agent_id")
+    if not isinstance(session, str) or not SEEN_NAME.fullmatch(session):
+        return None
+    if agent is not None and not (isinstance(agent, str) and SEEN_NAME.fullmatch(agent)):
+        return None
+    try:
+        directory = os.fsdecode(git(root, "rev-parse", "--git-path", SEEN_DIR)).rstrip("\n")
+    except MapError:
+        return None
+    return os.path.join(root, directory, session + ("." + agent if agent else ""))
+
+
+def row_key(row):
+    """What a row is remembered by: its text, so a rewritten row is shown again."""
+    return hashlib.sha1(row.encode("utf-8")).hexdigest()[:16]
+
+
+def read_seen(target):
+    if target is None:
+        return set()
+    try:
+        with open(target, encoding="ascii") as handle:
+            return set(handle.read().split())
+    except (OSError, ValueError):
+        return set()
+
+
+def add_seen(target, keys):
+    """Remember these rows as shown. Failing only means they are shown again."""
+    keys = set(keys) - read_seen(target)
+    if target is None or not keys:
+        return
+    directory = os.path.dirname(target)
+    try:
+        os.makedirs(directory, exist_ok=True)
+        if not os.path.exists(target):
+            # A session never says that it ended, so the files of old ones
+            # are cleared out whenever a new one starts its own.
+            expired = time.time() - SEEN_DAYS * 86400
+            for name in os.listdir(directory):
+                old = os.path.join(directory, name)
+                if os.path.getmtime(old) < expired:
+                    os.remove(old)
+        with open(target, "a", encoding="ascii") as handle:
+            handle.write("".join(key + "\n" for key in sorted(keys)))
+    except OSError:
+        pass
+
+
+def forget_seen(root, payload):
+    """Drop what a conversation was shown: after compaction it no longer holds the rows."""
+    target = seen_file(root, payload)
+    if target is not None and payload.get("source") in ("compact", "clear"):
+        try:
+            os.remove(target)
+        except OSError:
+            pass
+
+
 def show_row(root, payload):
     """Hand Claude the rows that name the file of a Read, Edit or Write call.
 
@@ -653,9 +783,13 @@ def show_row(root, payload):
     the agent. Claude receives the rows alongside the tool result. A row that
     cannot be trusted as it stands is still shown, because most edits leave
     its warning true, but the reason goes first: a caveat that trails the row
-    is read after the row has already been taken in. Never exits 2: that would
-    block the call, and a problem with the map is no reason to stop the work.
-    Problems go to stderr with a non-blocking exit code.
+    is read after the row has already been taken in. A row is given in full
+    once in a conversation: the calls on one file come in runs, a read and then
+    edit after edit, and the same rows with each of them cost more than the
+    file. After that only its place is given, which is enough to find it again
+    once the conversation has been compacted. Never exits 2: that would block the call, and a
+    problem with the map is no reason to stop the work. Problems go to stderr
+    with a non-blocking exit code.
     """
     tool_input = payload.get("tool_input")
     file_path = tool_input.get("file_path") if isinstance(tool_input, dict) else None
@@ -667,6 +801,7 @@ def show_row(root, payload):
         return 0
     try:
         refs, named, _ = load_rows(root, block_files(root))
+        target = seen_file(root, payload)
         places = [where for where in refs.get(path, ()) if not where.startswith(MAP_FILE + ":")]
         if not places:
             return 0
@@ -685,13 +820,20 @@ def show_row(root, payload):
     def quoted(paths):
         return ", ".join("`%s`" % member for member in paths)
 
-    lines = []
+    rows = {where: read_row(root, where) for where in places}
+    seen = read_seen(target)
+    lines, again, doubtful = [], {}, set()
     for where in places:
         own = named[where][0] == path
         label = "map row %s (%s)" % ("for this file" if own else "that also names this file", where)
         orphan = [member for member in named[where] if member not in current]
         unstamped = [member for member in named[where] if member not in lock]
         changed = [member for member in named[where] if current.get(member) not in lock.get(member, ())]
+        if row_key(rows[where]) in seen:
+            name, _, number = where.rpartition(":")
+            again.setdefault(name, []).append(number)
+            doubtful.update(orphan or unstamped or changed)
+            continue
         if orphan:
             lines.append(
                 "Orphan %s: %s is missing, ignored by git, or not a regular file, so "
@@ -710,9 +852,56 @@ def show_row(root, payload):
             )
         else:
             lines.append("M" + label[1:] + ":")
-        lines.append(read_row(root, where))
+        lines.append(rows[where])
+    if again:
+        # The caveat is said again each time: a row read in its block file came
+        # with none, and one given here may have gone stale since.
+        lines.append(
+            "Map rows that name this file and were given earlier in this conversation; "
+            "read them there if they are no longer in front of you: %s%s" % (
+                "; ".join("%s:%s" % (name, ",".join(numbers)) for name, numbers in again.items()),
+                ". Confirm them in the source before relying on them: %s changed after "
+                "the stamp, has none, or is missing" % quoted(sorted(doubtful)) if doubtful else "",
+            )
+        )
+    add_seen(target, {row_key(rows[where]) for where in places})
     text = "\n".join(lines)
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": text}}))
+    return 0
+
+
+def block_read(root, payload):
+    """Count a block file that Claude has read whole as its rows given.
+
+    Judged after the read and not before it: a read that was refused,
+    interrupted or failed put no row in front of Claude, and a row counted as
+    given then would never be given. The reply is a string when the call
+    failed. Part of a file may not hold a row, so a read that asked for a
+    range, or whose reply says it held fewer lines than the file has, does not
+    count.
+    """
+    tool_input, reply = payload.get("tool_input"), payload.get("tool_response")
+    if payload.get("tool_name") != "Read" or not isinstance(tool_input, dict):
+        return 0
+    if not isinstance(reply, dict):
+        return 0
+    file_path = tool_input.get("file_path")
+    if not isinstance(file_path, str) or {"offset", "limit"} & set(tool_input):
+        return 0
+    held = reply.get("file") if isinstance(reply.get("file"), dict) else {}
+    lines, total = held.get("numLines"), held.get("totalLines")
+    if isinstance(lines, int) and isinstance(total, int) and lines < total:
+        return 0
+    try:
+        path = repo_relative(root, file_path)
+        blocks = block_files(root)
+        if path not in blocks:
+            return 0
+        _, named, _ = load_rows(root, blocks)
+    except MapError:
+        return 0
+    rows = [read_row(root, where) for where in named if where.startswith(path + ":")]
+    add_seen(seen_file(root, payload), {row_key(row) for row in rows if len(row) <= READ_LINE})
     return 0
 
 
@@ -740,7 +929,10 @@ def hook_root(payload):
 def cmd_hook():
     """Claude Code hook: show a file's rows, block a stop while stale.
 
-    A PreToolUse event gets the rows naming the file of the tool call. Any other
+    A PreToolUse event gets the rows naming the file of the tool call, a
+    PostToolUse event records a block file that was read, and a SessionStart
+    event clears the record of the rows shown when the session was compacted
+    or cleared. Any other
     event is treated as Stop: exit 2 while the map is stale, but exit 0 when
     Claude is already continuing because of a stop hook, so an agent that
     cannot fix the map is not trapped in a loop. Stays silent in repositories
@@ -759,7 +951,12 @@ def cmd_hook():
         return 0
     if payload.get("hook_event_name") == "PreToolUse":
         return show_row(root, payload)
-    findings = collect(root)
+    if payload.get("hook_event_name") == "PostToolUse":
+        return block_read(root, payload)
+    if payload.get("hook_event_name") == "SessionStart":
+        forget_seen(root, payload)
+        return 0
+    findings, _ = judged(collect(root))
     if not findings:
         return 0
     print(render(findings, MAX_LISTED), file=sys.stderr)
@@ -774,6 +971,9 @@ def main(argv):
     try:
         if command == "hook":
             return cmd_hook()
+        if command == "guide":
+            print(GUIDE.replace("{map}", sys.argv[0]), end="")
+            return 0
         if command == "init":
             return cmd_init(find_root())
         if command == "check":
