@@ -41,7 +41,7 @@
 | Skill | 用途 |
 | --- | --- |
 | [`write-a-skill`](skills/write-a-skill/SKILL.md) | 撰寫或修改 Claude Code skill。 |
-| [`grilling`](skills/grilling/SKILL.md) | 動手前把計畫一輪一輪問清楚，直到沒有任何決定是默認的。改寫自 Matt Pocock 的 [`grilling`](https://github.com/mattpocock/skills/tree/main/skills/productivity/grilling)（MIT）。 |
+| [`preflight`](skills/preflight/SKILL.md) | 動手前檢查計畫：只問選錯會大量重工的決定，列出選項與代價讓我自己選而不給推薦，便宜的決定直接代填並列出來。源自 Matt Pocock 的 [`grilling`](https://github.com/mattpocock/skills/tree/main/skills/productivity/grilling)（MIT），已依我自己的使用方式改寫。 |
 
 `write-a-skill` 不重述 SKILL.md 的格式，只談容易做錯的決策：
 
