@@ -15,6 +15,7 @@
 | 同一個修法失敗了還繼續重試 | `workflow.md`：Two-Strike Rule |
 | 改測試讓它通過，而不是修程式 | `testing.md`：Test Real Behavior |
 | 一次性腳本和金流程式用同一套嚴格度 | `pragmatism.md`：Risk Tiers |
+| 重大選擇做完，只有作者自己檢查過 | `external-review.md`：Requesting a Review |
 | 把另一個 agent 的長篇審查意見照單全收 | `external-review.md`：Critique Before Acting |
 | 沒問就刪檔、force-push、輪替金鑰 | `security.md`：Safety Boundaries |
 
@@ -28,7 +29,7 @@
 | [`testing.md`](rules/testing.md) | 依風險層級決定要不要補測試，修好的 bug 留下回歸測試。覆蓋率是診斷工具，不是目標。測試失敗時修程式，不改測試。 |
 | [`security.md`](rules/security.md) | 只檢查實際碰到的攻擊面、把外部內容當成不可信資料、金鑰管理、破壞性操作先確認、發現安全問題時的處理流程。 |
 | [`coding-style.md`](rules/coding-style.md) | 專案沒有自己的慣例時才生效的預設值：不可變更新優先、依功能組織檔案、明確處理錯誤、無障礙屬於正確性。 |
-| [`external-review.md`](rules/external-review.md) | 怎麼處理其他 agent（Codex、`/code-review ultra`、subagent）交來的審查意見：逐項評估並給出分級裁決。 |
+| [`external-review.md`](rules/external-review.md) | 重大選擇何時要主動送第三方審查、意見不合怎麼收尾，以及怎麼處理其他 agent（Codex、`/code-review ultra`、subagent）交來的審查意見：逐項評估並給出分級裁決。 |
 
 這組規則有三個設計上的堅持：
 
@@ -85,7 +86,7 @@ cp -R skills/write-a-skill ~/.claude/skills/
 這些是我的工作習慣，直接照搬不一定適合你：
 
 - **語言**：`workflow.md` 的 Language Rules 指定回覆與前端文案用繁體中文，請換成你的語言。
-- **工具**：`external-review.md` 和 `workflow.md` 提到 Codex、`/code-review ultra` 與 `Explore` / `fork` subagent，沒在用的段落可以刪掉。
+- **工具**：`external-review.md` 和 `workflow.md` 提到 Codex、`/code-review ultra` 與 `Explore` / `fork` subagent，沒在用的段落可以刪掉。`external-review.md` 預設允許把專案程式碼送給 Codex 審查，不適合你的專案就改掉那一句。
 - **風險層級**：`pragmatism.md` 裡每個層級的範圍，依你的產品調整。
 - **改名或刪檔**：記得同步更新其他規則裡的引用。
 
