@@ -69,7 +69,7 @@ A frontmatter skeleton is in [templates/skill-template.md](templates/skill-templ
 
 ## Before calling it done
 
-1. Run the skill on two or three realistic prompts in a fresh context (a new session or `claude -p`), not the session that wrote it: that session already holds the background, which hides gaps in the written instructions. Read the trace as well as the result, since wasted steps point at unclear instructions. Point a skill with side effects at a disposable target (a throwaway repo, a staging endpoint), not the real one.
+1. Run the skill on two or three realistic prompts in a fresh context (a new session or `claude -p`), not the session that wrote it: that session already holds the background, which hides gaps in the written instructions. Read the trace as well as the result, since wasted steps point at unclear instructions. Point a skill with side effects at a disposable target (a throwaway repo, a staging endpoint), not the real one. When revising a skill after a failure, include the failing case and a nearby case where the old behavior was right among those prompts. Compare with the previous version when practical, since the disabled baseline cannot reveal regressions between versions.
 2. Run the same prompts with the skill switched off (`"skillOverrides": {"<name>": "off"}` in settings). If the output is indistinguishable, the skill adds nothing: cut it down or do not ship it.
 3. For a model-invoked skill, try a few prompts that should trigger it and a few near-misses that should not. For a manual skill, confirm that a prompt describing its task does not trigger it.
 4. Run the validator and re-read the frontmatter field names, as described above.
